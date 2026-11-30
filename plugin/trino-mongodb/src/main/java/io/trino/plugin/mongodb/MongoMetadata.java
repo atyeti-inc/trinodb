@@ -26,6 +26,8 @@ import io.trino.plugin.base.projection.ApplyProjectionUtil.ProjectedColumnRepres
 import io.trino.plugin.mongodb.MongoIndex.MongodbIndexKey;
 import io.trino.plugin.mongodb.ptf.Query.QueryFunctionHandle;
 import io.trino.spi.TrinoException;
+import io.trino.spi.connector.AggregateFunction;
+import io.trino.spi.connector.AggregationApplicationResult;
 import io.trino.spi.connector.Assignment;
 import io.trino.spi.connector.ColumnHandle;
 import io.trino.spi.connector.ColumnMetadata;
@@ -88,6 +90,7 @@ import java.util.function.UnaryOperator;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkState;
+import static com.google.common.base.Verify.verify;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.ImmutableMap.toImmutableMap;
 import static com.google.common.collect.ImmutableSet.toImmutableSet;
@@ -104,8 +107,10 @@ import static io.trino.plugin.base.projection.ApplyProjectionUtil.replaceWithNew
 import static io.trino.plugin.mongodb.MongoSession.COLLECTION_NAME;
 import static io.trino.plugin.mongodb.MongoSession.DATABASE_NAME;
 import static io.trino.plugin.mongodb.MongoSession.ID;
+import static io.trino.plugin.mongodb.MongoSessionProperties.isAggregationPushdownEnabled;
 import static io.trino.plugin.mongodb.MongoSessionProperties.isProjectionPushdownEnabled;
 import static io.trino.plugin.mongodb.TypeUtils.isPushdownSupportedDomain;
+import static io.trino.plugin.mongodb.TypeUtils.isPushdownSupportedType;
 import static io.trino.spi.StandardErrorCode.GENERIC_INTERNAL_ERROR;
 import static io.trino.spi.StandardErrorCode.NOT_SUPPORTED;
 import static io.trino.spi.connector.RelationColumnsMetadata.forTable;
@@ -130,6 +135,8 @@ public class MongoMetadata
 {
     private static final Logger log = Logger.get(MongoMetadata.class);
     private static final Type TRINO_PAGE_SINK_ID_COLUMN_TYPE = BigintType.BIGINT;
+
+    private static final String SYNTHETIC_COLUMN_NAME_PREFIX = "_trino_agg_";
 
     private static final int MAX_QUALIFIED_IDENTIFIER_BYTE_LENGTH = 120;
 
@@ -815,6 +822,103 @@ public class MongoMetadata
                 && fields.get(1).getType().equals(VARCHAR)
                 && fields.get(2).getName().orElseThrow().equals(ID);
         // Id type can be of any type
+    }
+
+    @Override
+    public Optional<AggregationApplicationResult<ConnectorTableHandle>> applyAggregation(
+            ConnectorSession session,
+            ConnectorTableHandle table,
+            List<AggregateFunction> aggregates,
+            Map<String, ColumnHandle> assignments,
+            List<List<ColumnHandle>> groupingSets)
+    {
+        if (!isAggregationPushdownEnabled(session)) {
+            return Optional.empty();
+        }
+
+        MongoTableHandle handle = (MongoTableHandle) table;
+        if (handle.filter().isPresent()) {
+            return Optional.empty();
+        }
+        if (handle.aggregation().isPresent()) {
+            return Optional.empty();
+        }
+        if (handle.limit().isPresent()) {
+            return Optional.empty();
+        }
+
+        // Global aggregation is represented by [[]]
+        verify(!groupingSets.isEmpty(), "No grouping sets provided");
+        if (groupingSets.size() != 1) {
+            return Optional.empty();
+        }
+
+        List<MongoColumnHandle> groupingColumns = groupingSets.getFirst().stream()
+                .map(MongoColumnHandle.class::cast)
+                .collect(toImmutableList());
+
+        for (MongoColumnHandle column : groupingColumns) {
+            if (!isPushdownSupportedType(column.type())) {
+                return Optional.empty();
+            }
+        }
+
+        if (aggregates.isEmpty() && groupingColumns.isEmpty()) {
+            return Optional.empty();
+        }
+
+        Set<String> columnNames = assignments.values().stream()
+                .map(MongoColumnHandle.class::cast)
+                .map(MongoColumnHandle::baseName)
+                .collect(toImmutableSet());
+
+        ImmutableList.Builder<ConnectorExpression> projections = ImmutableList.builder();
+        ImmutableList.Builder<Assignment> resultAssignments = ImmutableList.builder();
+        ImmutableList.Builder<MongoAccumulator> accumulators = ImmutableList.builder();
+        ImmutableList.Builder<MongoColumnHandle> syntheticColumns = ImmutableList.builder();
+
+        for (int i = 0; i < aggregates.size(); i++) {
+            AggregateFunction aggregate = aggregates.get(i);
+            String syntheticName = SYNTHETIC_COLUMN_NAME_PREFIX + i;
+            while (assignments.containsKey(syntheticName) || columnNames.contains(syntheticName)) {
+                syntheticName = "_" + syntheticName;
+            }
+
+            MongoColumnHandle syntheticColumn = new MongoColumnHandle(
+                    syntheticName,
+                    ImmutableList.of(),
+                    aggregate.getOutputType(),
+                    false,
+                    false,
+                    Optional.empty());
+
+            Optional<MongoAccumulator> accumulator = MongoAggregationTranslator.translate(aggregate, assignments, syntheticColumn);
+            if (accumulator.isEmpty()) {
+                return Optional.empty();
+            }
+
+            projections.add(new Variable(syntheticName, aggregate.getOutputType()));
+            resultAssignments.add(new Assignment(syntheticName, syntheticColumn, aggregate.getOutputType()));
+            accumulators.add(accumulator.get());
+            syntheticColumns.add(syntheticColumn);
+        }
+
+        ImmutableSet<MongoColumnHandle> newProjectedColumns = ImmutableSet.<MongoColumnHandle>builder()
+                .addAll(groupingColumns)
+                .addAll(syntheticColumns.build())
+                .build();
+
+        MongoAggregation mongoAggregation = MongoAggregation.singleGroupingSet(groupingColumns, accumulators.build());
+        MongoTableHandle updatedTableHandle = handle
+                .withProjectedColumns(newProjectedColumns)
+                .withAggregation(mongoAggregation);
+
+        return Optional.of(new AggregationApplicationResult<>(
+                updatedTableHandle,
+                projections.build(),
+                resultAssignments.build(),
+                ImmutableMap.of(),
+                false));
     }
 
     @Override
