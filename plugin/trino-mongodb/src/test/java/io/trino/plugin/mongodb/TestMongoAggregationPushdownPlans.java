@@ -19,6 +19,7 @@ import com.google.common.io.Closer;
 import com.mongodb.client.MongoClient;
 import io.trino.Session;
 import io.trino.spi.predicate.TupleDomain;
+import io.trino.sql.planner.assertions.AggregationStepMatcher;
 import io.trino.sql.planner.assertions.BasePushdownPlanTest;
 import io.trino.sql.planner.plan.AggregationNode;
 import io.trino.testing.PlanTester;
@@ -87,7 +88,7 @@ public class TestMongoAggregationPushdownPlans
     public void testGlobalAggregationPushdown()
     {
         String tableName = "test_global_agg_" + randomNameSuffix();
-        getPlanTester().executeStatement("CREATE TABLE " + tableName + " AS SELECT 10 AS val");
+        getPlanTester().executeStatement("CREATE TABLE " + tableName + " AS SELECT BIGINT '10' AS val");
 
         assertPlan(
                 "SELECT count(*), sum(val), avg(val), min(val), max(val) FROM " + tableName,
@@ -107,7 +108,7 @@ public class TestMongoAggregationPushdownPlans
     public void testGroupedAggregationPushdown()
     {
         String tableName = "test_grouped_agg_" + randomNameSuffix();
-        getPlanTester().executeStatement("CREATE TABLE " + tableName + " AS SELECT 'grp' AS group_col, 10 AS val");
+        getPlanTester().executeStatement("CREATE TABLE " + tableName + " AS SELECT 'grp' AS group_col, BIGINT '10' AS val");
 
         assertPlan(
                 "SELECT group_col, count(*), sum(val) FROM " + tableName + " GROUP BY group_col",
@@ -141,7 +142,7 @@ public class TestMongoAggregationPushdownPlans
                                 anyTree(tableScan(
                                         table -> ((MongoTableHandle) table).aggregation().isEmpty(),
                                         TupleDomain.all(),
-                                        ImmutableMap.of())))));
+                                        ImmutableMap.of()))).with(new AggregationStepMatcher(AggregationNode.Step.FINAL))));
     }
 
     @Test
@@ -157,7 +158,7 @@ public class TestMongoAggregationPushdownPlans
                                 anyTree(tableScan(
                                         table -> ((MongoTableHandle) table).aggregation().isEmpty(),
                                         TupleDomain.all(),
-                                        ImmutableMap.of())))));
+                                        ImmutableMap.of()))).with(new AggregationStepMatcher(AggregationNode.Step.FINAL))));
 
         assertPlan(
                 "SELECT approx_distinct(val) FROM " + tableName,
@@ -166,7 +167,7 @@ public class TestMongoAggregationPushdownPlans
                                 anyTree(tableScan(
                                         table -> ((MongoTableHandle) table).aggregation().isEmpty(),
                                         TupleDomain.all(),
-                                        ImmutableMap.of())))));
+                                        ImmutableMap.of()))).with(new AggregationStepMatcher(AggregationNode.Step.FINAL))));
     }
 
     @Test
@@ -182,6 +183,6 @@ public class TestMongoAggregationPushdownPlans
                                 anyTree(tableScan(
                                         table -> ((MongoTableHandle) table).aggregation().isEmpty(),
                                         TupleDomain.all(),
-                                        ImmutableMap.of())))));
+                                        ImmutableMap.of()))).with(new AggregationStepMatcher(AggregationNode.Step.FINAL))));
     }
 }

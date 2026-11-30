@@ -107,7 +107,7 @@ final class MongoAggregationTranslator
             return Optional.empty();
         }
         ColumnHandle columnHandle = assignments.get(variable.getName());
-        if (columnHandle instanceof MongoColumnHandle mongoColumnHandle) {
+        if (columnHandle instanceof MongoColumnHandle mongoColumnHandle && mongoColumnHandle.isBaseColumn()) {
             return Optional.of(mongoColumnHandle);
         }
         return Optional.empty();

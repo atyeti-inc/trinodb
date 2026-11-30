@@ -30,6 +30,9 @@ import com.google.common.util.concurrent.UncheckedExecutionException;
 import com.mongodb.DBRef;
 import com.mongodb.MongoCommandException;
 import com.mongodb.MongoNamespace;
+import com.mongodb.ServerAddress;
+import com.mongodb.ServerCursor;
+import com.mongodb.client.AggregateIterable;
 import com.mongodb.client.FindIterable;
 import com.mongodb.client.MongoClient;
 import com.mongodb.client.MongoCollection;
@@ -82,6 +85,7 @@ import java.util.Date;
 import java.util.List;
 import java.util.Map;
 import java.util.Map.Entry;
+import java.util.NoSuchElementException;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ExecutionException;
@@ -532,6 +536,10 @@ public class MongoSession
         Set<MongoColumnHandle> projectedColumns = tableHandle.projectedColumns();
         checkArgument(projectedColumns.isEmpty() || projectedColumns.containsAll(columns), "projectedColumns must be empty or equal to columns");
 
+        if (tableHandle.aggregation().isPresent()) {
+            return executeAggregation(tableHandle, columns);
+        }
+
         Document projection = buildProjection(columns, implicitPrefix);
 
         MongoCollection<Document> collection = getCollection(tableHandle.remoteTableName());
@@ -545,6 +553,187 @@ public class MongoSession
         }
 
         return iterable.iterator();
+    }
+
+    private MongoCursor<Document> executeAggregation(MongoTableHandle tableHandle, List<MongoColumnHandle> columns)
+    {
+        MongoAggregation aggregation = tableHandle.aggregation().orElseThrow();
+        MongoCollection<Document> collection = getCollection(tableHandle.remoteTableName());
+
+        List<Document> pipeline = new ArrayList<>();
+
+        Document filter = buildFilter(tableHandle);
+        if (!filter.isEmpty()) {
+            pipeline.add(new Document("$match", filter));
+        }
+
+        List<MongoColumnHandle> groupByColumns = aggregation.groupingSets().isEmpty()
+                ? ImmutableList.of()
+                : aggregation.groupingSets().getFirst();
+
+        Document groupStage = new Document();
+        if (groupByColumns.isEmpty()) {
+            groupStage.append("_id", null);
+        }
+        else {
+            Document idDoc = new Document();
+            for (MongoColumnHandle groupCol : groupByColumns) {
+                idDoc.append(groupCol.baseName(), "$" + groupCol.getQualifiedName());
+            }
+            groupStage.append("_id", idDoc);
+        }
+
+        for (MongoAccumulator accumulator : aggregation.accumulators()) {
+            String accName = accumulator.projectedColumn().baseName();
+            String func = accumulator.functionName();
+            List<MongoColumnHandle> args = accumulator.arguments();
+
+            switch (func) {
+                case "count" -> {
+                    if (args.isEmpty()) {
+                        groupStage.append(accName, new Document("$sum", 1));
+                    }
+                    else {
+                        String argPath = "$" + args.getFirst().getQualifiedName();
+                        groupStage.append(accName, new Document("$sum",
+                                new Document("$cond", ImmutableList.of(
+                                        new Document("$ne", ImmutableList.of(argPath, null)),
+                                        1,
+                                        0))));
+                    }
+                }
+                case "sum" -> {
+                    String argPath = "$" + args.getFirst().getQualifiedName();
+                    groupStage.append(accName, new Document("$sum", argPath));
+                    groupStage.append("__has_val_" + accName, new Document("$max",
+                            new Document("$cond", ImmutableList.of(
+                                    new Document("$ne", ImmutableList.of(argPath, null)),
+                                    1,
+                                    0))));
+                }
+                case "avg" -> {
+                    String argPath = "$" + args.getFirst().getQualifiedName();
+                    groupStage.append(accName, new Document("$avg", argPath));
+                }
+                case "min" -> {
+                    String argPath = "$" + args.getFirst().getQualifiedName();
+                    groupStage.append(accName, new Document("$min", argPath));
+                }
+                case "max" -> {
+                    String argPath = "$" + args.getFirst().getQualifiedName();
+                    groupStage.append(accName, new Document("$max", argPath));
+                }
+                default -> throw new IllegalArgumentException("Unsupported aggregate function: " + func);
+            }
+        }
+        pipeline.add(new Document("$group", groupStage));
+
+        Document projectStage = new Document();
+        projectStage.append("_id", 0);
+
+        for (MongoColumnHandle groupCol : groupByColumns) {
+            projectStage.append(groupCol.baseName(), "$_id." + groupCol.baseName());
+        }
+
+        for (MongoAccumulator accumulator : aggregation.accumulators()) {
+            String accName = accumulator.projectedColumn().baseName();
+            if (accumulator.functionName().equals("sum")) {
+                projectStage.append(accName, new Document("$cond", ImmutableList.of(
+                        new Document("$eq", ImmutableList.of("$__has_val_" + accName, 1)),
+                        "$" + accName,
+                        null)));
+            }
+            else {
+                projectStage.append(accName, "$" + accName);
+            }
+        }
+        pipeline.add(new Document("$project", projectStage));
+
+        tableHandle.limit().ifPresent(limit -> pipeline.add(new Document("$limit", limit)));
+
+        log.debug("Aggregate documents: collection: %s, pipeline: %s", tableHandle.schemaTableName(), pipeline);
+
+        AggregateIterable<Document> iterable = collection.aggregate(pipeline)
+                .collation(SIMPLE_COLLATION)
+                .allowDiskUse(true);
+
+        if (cursorBatchSize != 0) {
+            iterable.batchSize(cursorBatchSize);
+        }
+
+        MongoCursor<Document> cursor = iterable.iterator();
+
+        if (groupByColumns.isEmpty() && !cursor.hasNext()) {
+            cursor.close();
+            Document defaultDoc = new Document();
+            for (MongoAccumulator accumulator : aggregation.accumulators()) {
+                String accName = accumulator.projectedColumn().baseName();
+                if (accumulator.functionName().equals("count")) {
+                    defaultDoc.append(accName, 0L);
+                }
+                else {
+                    defaultDoc.append(accName, null);
+                }
+            }
+            return new MongoAggregationDefaultCursor(defaultDoc);
+        }
+
+        return cursor;
+    }
+
+    private static class MongoAggregationDefaultCursor
+            implements MongoCursor<Document>
+    {
+        private final Document document;
+        private boolean consumed;
+
+        public MongoAggregationDefaultCursor(Document document)
+        {
+            this.document = requireNonNull(document, "document is null");
+        }
+
+        @Override
+        public void close() {}
+
+        @Override
+        public boolean hasNext()
+        {
+            return !consumed;
+        }
+
+        @Override
+        public Document next()
+        {
+            if (consumed) {
+                throw new NoSuchElementException();
+            }
+            consumed = true;
+            return document;
+        }
+
+        @Override
+        public int available()
+        {
+            return consumed ? 0 : 1;
+        }
+
+        @Override
+        public Document tryNext()
+        {
+            return hasNext() ? next() : null;
+        }
+
+        @Override
+        public ServerCursor getServerCursor()
+        {
+            return null;
+        }
+
+        @Override
+        public ServerAddress getServerAddress()
+        {
+            return new ServerAddress();
+        }
     }
 
     @VisibleForTesting

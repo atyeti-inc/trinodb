@@ -858,12 +858,12 @@ public class MongoMetadata
                 .collect(toImmutableList());
 
         for (MongoColumnHandle column : groupingColumns) {
-            if (!isPushdownSupportedType(column.type())) {
+            if (!column.isBaseColumn() || !isPushdownSupportedType(column.type())) {
                 return Optional.empty();
             }
         }
 
-        if (aggregates.isEmpty() && groupingColumns.isEmpty()) {
+        if (aggregates.isEmpty()) {
             return Optional.empty();
         }
 

@@ -74,7 +74,7 @@ public class MongoPageSourceProvider
 
         MongoTableHandle newTableHandle = tableHandle;
 
-        if (!dynamicPredicate.isAll() && tableHandle.limit().isEmpty()) {
+        if (!dynamicPredicate.isAll() && tableHandle.limit().isEmpty() && tableHandle.aggregation().isEmpty()) {
             TupleDomain<ColumnHandle> newDomain = tableHandle
                     .constraint()
                     .intersect(dynamicPredicate);
