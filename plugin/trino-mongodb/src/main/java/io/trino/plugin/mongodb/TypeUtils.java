@@ -59,6 +59,17 @@ public final class TypeUtils
         return type.getBaseName().equals(JSON);
     }
 
+    public static boolean isNumericType(Type type)
+    {
+        return type.equals(BIGINT)
+                || type.equals(INTEGER)
+                || type.equals(SMALLINT)
+                || type.equals(TINYINT)
+                || type.equals(REAL)
+                || type.equals(DOUBLE)
+                || type instanceof DecimalType;
+    }
+
     public static boolean isPushdownSupportedType(Type type)
     {
         return type instanceof CharType

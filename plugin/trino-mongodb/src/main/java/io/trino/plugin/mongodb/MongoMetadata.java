@@ -26,6 +26,8 @@ import io.trino.plugin.base.projection.ApplyProjectionUtil.ProjectedColumnRepres
 import io.trino.plugin.mongodb.MongoIndex.MongodbIndexKey;
 import io.trino.plugin.mongodb.ptf.Query.QueryFunctionHandle;
 import io.trino.spi.TrinoException;
+import io.trino.spi.connector.AggregateFunction;
+import io.trino.spi.connector.AggregationApplicationResult;
 import io.trino.spi.connector.Assignment;
 import io.trino.spi.connector.ColumnHandle;
 import io.trino.spi.connector.ColumnMetadata;
@@ -88,6 +90,7 @@ import java.util.function.UnaryOperator;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkState;
+import static com.google.common.base.Verify.verify;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.ImmutableMap.toImmutableMap;
 import static com.google.common.collect.ImmutableSet.toImmutableSet;
@@ -104,6 +107,7 @@ import static io.trino.plugin.base.projection.ApplyProjectionUtil.replaceWithNew
 import static io.trino.plugin.mongodb.MongoSession.COLLECTION_NAME;
 import static io.trino.plugin.mongodb.MongoSession.DATABASE_NAME;
 import static io.trino.plugin.mongodb.MongoSession.ID;
+import static io.trino.plugin.mongodb.MongoSessionProperties.isAggregationPushdownEnabled;
 import static io.trino.plugin.mongodb.MongoSessionProperties.isProjectionPushdownEnabled;
 import static io.trino.plugin.mongodb.TypeUtils.isPushdownSupportedDomain;
 import static io.trino.spi.StandardErrorCode.GENERIC_INTERNAL_ERROR;
@@ -132,6 +136,7 @@ public class MongoMetadata
     private static final Type TRINO_PAGE_SINK_ID_COLUMN_TYPE = BigintType.BIGINT;
 
     private static final int MAX_QUALIFIED_IDENTIFIER_BYTE_LENGTH = 120;
+    private static final String SYNTHETIC_COLUMN_NAME_PREFIX = "_mfgnrtd_";
 
     private final MongoSession mongoSession;
 
@@ -815,6 +820,162 @@ public class MongoMetadata
                 && fields.get(1).getType().equals(VARCHAR)
                 && fields.get(2).getName().orElseThrow().equals(ID);
         // Id type can be of any type
+    }
+
+    @Override
+    public Optional<AggregationApplicationResult<ConnectorTableHandle>> applyAggregation(
+            ConnectorSession session,
+            ConnectorTableHandle table,
+            List<AggregateFunction> aggregates,
+            Map<String, ColumnHandle> assignments,
+            List<List<ColumnHandle>> groupingSets)
+    {
+        if (!isAggregationPushdownEnabled(session)) {
+            return Optional.empty();
+        }
+
+        MongoTableHandle handle = (MongoTableHandle) table;
+
+        if (handle.aggregation().isPresent()) {
+            return Optional.empty();
+        }
+
+        if (handle.limit().isPresent()) {
+            return Optional.empty();
+        }
+
+        verify(!groupingSets.isEmpty(), "No grouping sets provided");
+        if (groupingSets.size() != 1) {
+            return Optional.empty();
+        }
+
+        List<ColumnHandle> groupingKeys = groupingSets.getFirst();
+        if (aggregates.isEmpty() && groupingKeys.isEmpty()) {
+            return Optional.empty();
+        }
+
+        ImmutableList.Builder<MongoColumnHandle> groupingColumns = ImmutableList.builder();
+        for (ColumnHandle columnHandle : groupingKeys) {
+            if (!(columnHandle instanceof MongoColumnHandle mongoColumn)) {
+                return Optional.empty();
+            }
+            if (!TypeUtils.isPushdownSupportedType(mongoColumn.type())) {
+                return Optional.empty();
+            }
+            groupingColumns.add(mongoColumn);
+        }
+        List<MongoColumnHandle> groupingColumnsList = groupingColumns.build();
+
+        ImmutableList.Builder<ConnectorExpression> projections = ImmutableList.builder();
+        ImmutableList.Builder<Assignment> resultAssignments = ImmutableList.builder();
+        ImmutableList.Builder<MongoAccumulator> accumulators = ImmutableList.builder();
+
+        Set<String> columnNames = assignments.values().stream()
+                .filter(MongoColumnHandle.class::isInstance)
+                .map(MongoColumnHandle.class::cast)
+                .map(MongoColumnHandle::baseName)
+                .collect(toImmutableSet());
+
+        for (int i = 0; i < aggregates.size(); i++) {
+            AggregateFunction aggregate = aggregates.get(i);
+            if (aggregate.isDistinct() || aggregate.getFilter().isPresent() || !aggregate.getSortItems().isEmpty()) {
+                return Optional.empty();
+            }
+
+            String colName = SYNTHETIC_COLUMN_NAME_PREFIX + i;
+            while (assignments.containsKey(colName) || columnNames.contains(colName)) {
+                colName = "_" + colName;
+            }
+
+            MongoColumnHandle syntheticColumn = new MongoColumnHandle(
+                    colName,
+                    ImmutableList.of(),
+                    aggregate.getOutputType(),
+                    false,
+                    false,
+                    Optional.empty());
+
+            Optional<MongoAccumulator> accumulator = createAccumulator(aggregate, assignments, syntheticColumn);
+            if (accumulator.isEmpty()) {
+                return Optional.empty();
+            }
+
+            projections.add(new Variable(colName, aggregate.getOutputType()));
+            resultAssignments.add(new Assignment(colName, syntheticColumn, aggregate.getOutputType()));
+            accumulators.add(accumulator.get());
+        }
+
+        MongoAggregation aggregation = MongoAggregation.singleGroupingSet(groupingColumnsList, accumulators.build());
+
+        ImmutableSet.Builder<MongoColumnHandle> newProjectedColumns = ImmutableSet.builder();
+        newProjectedColumns.addAll(groupingColumnsList);
+        for (Assignment assignment : resultAssignments.build()) {
+            newProjectedColumns.add((MongoColumnHandle) assignment.getColumn());
+        }
+
+        MongoTableHandle newTableHandle = handle
+                .withProjectedColumns(newProjectedColumns.build())
+                .withAggregation(aggregation);
+
+        return Optional.of(new AggregationApplicationResult<>(
+                newTableHandle,
+                projections.build(),
+                resultAssignments.build(),
+                ImmutableMap.of(),
+                false));
+    }
+
+    private static Optional<MongoAccumulator> createAccumulator(
+            AggregateFunction function,
+            Map<String, ColumnHandle> assignments,
+            MongoColumnHandle projectedColumn)
+    {
+        String functionName = function.getFunctionName().toLowerCase(ENGLISH);
+        List<ConnectorExpression> arguments = function.getArguments();
+
+        return switch (functionName) {
+            case "count" -> {
+                if (arguments.isEmpty()) {
+                    yield Optional.of(new MongoAccumulator(projectedColumn, "count", ImmutableList.of(), false));
+                }
+                if (arguments.size() == 1) {
+                    yield resolveColumnArgument(arguments.getFirst(), assignments)
+                            .filter(col -> TypeUtils.isPushdownSupportedType(col.type()))
+                            .map(col -> new MongoAccumulator(projectedColumn, "count", ImmutableList.of(col), false));
+                }
+                yield Optional.empty();
+            }
+            case "sum", "avg" -> {
+                if (arguments.size() != 1) {
+                    yield Optional.empty();
+                }
+                yield resolveColumnArgument(arguments.getFirst(), assignments)
+                        .filter(col -> TypeUtils.isNumericType(col.type()))
+                        .map(col -> new MongoAccumulator(projectedColumn, functionName, ImmutableList.of(col), false));
+            }
+            case "min", "max" -> {
+                if (arguments.size() != 1) {
+                    yield Optional.empty();
+                }
+                yield resolveColumnArgument(arguments.getFirst(), assignments)
+                        .filter(col -> TypeUtils.isPushdownSupportedType(col.type()))
+                        .map(col -> new MongoAccumulator(projectedColumn, functionName, ImmutableList.of(col), false));
+            }
+            default -> Optional.empty();
+        };
+    }
+
+    private static Optional<MongoColumnHandle> resolveColumnArgument(
+            ConnectorExpression argument,
+            Map<String, ColumnHandle> assignments)
+    {
+        if (argument instanceof Variable variable) {
+            ColumnHandle handle = assignments.get(variable.getName());
+            if (handle instanceof MongoColumnHandle mongoColumn) {
+                return Optional.of(mongoColumn);
+            }
+        }
+        return Optional.empty();
     }
 
     @Override
