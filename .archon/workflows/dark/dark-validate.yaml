@@ -61,27 +61,30 @@ nodes:
 
       # Step 2: Airlift Commit Message Structure
       echo "=== Step 2: Airlift Commit Message Structure ==="
-      COMMITS=$(git rev-list "$DIFF_BASE..HEAD" 2>/dev/null || git rev-list -n 1 HEAD)
+      COMMITS=$(git --no-replace-objects rev-list "$DIFF_BASE..HEAD" 2>/dev/null || git --no-replace-objects rev-list -n 1 HEAD)
       COMMIT_ERRORS=()
 
       for commit in $COMMITS; do
-        SUBJECT=$(git log -1 --format="%s" "$commit")
-        BODY=$(git log -1 --format="%b" "$commit")
+        SUBJECT=$(git --no-replace-objects log -1 --format="%s" "$commit")
+        BODY=$(git --no-replace-objects log -1 --format="%b" "$commit")
 
-        SUBJECT_LEN=${#SUBJECT}
+        # Strip trailing PR reference annotations appended by GitHub merge/squash (e.g. " (#50)" or " (#50) (#53) ")
+        SUBJECT_CLEAN=$(printf '%s\n' "$SUBJECT" | sed -E 's/([[:space:]]*\([#!]?[0-9]+\))+[[:space:]]*$//')
+
+        SUBJECT_LEN=${#SUBJECT_CLEAN}
         if [ "$SUBJECT_LEN" -gt 60 ]; then
           COMMIT_ERRORS+=("Commit $commit subject exceeds 60 characters (actual: $SUBJECT_LEN)")
         fi
 
-        if ! [[ "$SUBJECT" =~ ^[A-Z] ]]; then
-          COMMIT_ERRORS+=("Commit $commit subject must begin with a capital letter (subject: '$SUBJECT')")
+        if ! [[ "$SUBJECT_CLEAN" =~ ^[A-Z] ]]; then
+          COMMIT_ERRORS+=("Commit $commit subject must begin with a capital letter (subject: '$SUBJECT_CLEAN')")
         fi
 
-        if [[ "$SUBJECT" =~ \.$ ]]; then
-          COMMIT_ERRORS+=("Commit $commit subject must not end with a period (subject: '$SUBJECT')")
+        if [[ "$SUBJECT_CLEAN" =~ \.$ ]]; then
+          COMMIT_ERRORS+=("Commit $commit subject must not end with a period (subject: '$SUBJECT_CLEAN')")
         fi
 
-        FIRST_WORD=$(echo "$SUBJECT" | awk '{print $1}' | tr -d ':,')
+        FIRST_WORD=$(printf '%s\n' "$SUBJECT_CLEAN" | awk '{print $1}' | tr -d ':,')
         if [[ "$FIRST_WORD" =~ (Added|Fixed|Updated|Removed|Changed|Implemented|Resolved) ]]; then
           COMMIT_ERRORS+=("Commit $commit uses past-tense verb '$FIRST_WORD'; imperative mood required")
         fi
